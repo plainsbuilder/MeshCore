@@ -3,7 +3,32 @@
 #include <helpers/radiolib/CustomSX1262Wrapper.h>
 #include "WioTrackerL1Board.h"
 
-// All power values are SX1262 settings, not calibrated module output in dBm.
+// Requested values are conducted Wio-SX1262-1W output in dBm, not raw SX1262
+// drive. RadioLib's SX1262 path only accepts -9..22, and this module's
+// datasheet further limits drive to 15. Mapping (Seeed datasheet v1.2 Figure 6
+// / Figure 7, 3.3 V; bench-verify conducted power):
+//
+//   SX1262 drive | conducted dBm
+//           -2   | 16.5
+//           -1   | 17.4
+//            0   | 18.3
+//            1   | 19.3
+//            2   | 20.5
+//            3   | 21.2
+//            4   | 22.5
+//            5   | 23.3
+//            6   | 24.3
+//            7   | 25.4
+//            8   | 26.2
+//            9   | 27.0
+//           10   | 27.6
+//           11   | 28.2
+//           12   | 28.8   datasheet recommended maximum
+//           13   | 29.3
+//           14   | 29.8   skipped (Seeed: do not program SX1262 to 14)
+//           15   | 30.2   datasheet 30 dBm / 1 W point
+//
+// Drive > 15 is never programmed. A 30 dBm request uses drive 15.
 class WioTrackerL1Radio : public CustomSX1262 {
   int8_t _requested = LORA_TX_POWER;
   bool _standbyOk = false;
@@ -43,6 +68,46 @@ public:
     return (bits & 0x7f800000U) != 0x7f800000U;
   }
 
+  // Map a conducted-dBm request onto raw SX1262 drive in MIN_DRIVE..MAX_DRIVE.
+  static int8_t driveForConducted(int8_t requestedDbm) {
+    if (requestedDbm >= WioTrackerL1Board::MAX_REQUESTED_DBM) {
+      return WioTrackerL1Board::MAX_DRIVE;
+    }
+    // Conducted output in tenths of a dBm for SX1262 drive -2..15.
+    static constexpr int8_t TABLE_DRIVE0 = -2;
+    static constexpr uint8_t TABLE_LEN = 18;
+    static constexpr uint16_t CONDUCTED_TENTHS[TABLE_LEN] = {
+      165, 174, 183, 193, 205, 212, 225, 233, 243,
+      254, 262, 270, 276, 282, 288, 293, 298, 302
+    };
+
+    if (requestedDbm < 16) {
+      // Below the Figure 7 table, keep ~18.5 dB low-end gain and clamp.
+      int drive = requestedDbm - 18;
+      if (drive < WioTrackerL1Board::MIN_DRIVE) drive = WioTrackerL1Board::MIN_DRIVE;
+      if (drive > TABLE_DRIVE0) drive = TABLE_DRIVE0;
+      return (int8_t)drive;
+    }
+
+    const int target = requestedDbm * 10;
+    uint8_t best = 0;
+    int bestErr = 10000;
+    for (uint8_t i = 0; i < TABLE_LEN; i++) {
+      int err = (int)CONDUCTED_TENTHS[i] - target;
+      if (err < 0) err = -err;
+      if (err < bestErr) {
+        bestErr = err;
+        best = i;
+      }
+    }
+    int8_t drive = (int8_t)(TABLE_DRIVE0 + best);
+    // Seeed wiki: do not configure the SX1262 to 14 dBm on this module.
+    if (drive == 14) drive = 13;
+    if (drive > WioTrackerL1Board::MAX_DRIVE) drive = WioTrackerL1Board::MAX_DRIVE;
+    if (drive < WioTrackerL1Board::MIN_DRIVE) drive = WioTrackerL1Board::MIN_DRIVE;
+    return drive;
+  }
+
   int16_t setFrequency(float mhz) override {
     // Let RadioLib validate the frequency. A failed retune invalidates the old channel.
     int16_t err = finiteValue(mhz) ? SX1262::setFrequency(mhz) : RADIOLIB_ERR_INVALID_FREQUENCY;
@@ -51,9 +116,13 @@ public:
   }
 
   int16_t setOutputPower(int8_t dbm) override {
-    // Defer both begin() and runtime requests until standby immediately before TX.
+    // dbm is conducted module output. Do not pass 23..30 to RadioLib's
+    // SX1262 checker; applyDrive() programs the mapped -9..15 chip setting.
+    if (dbm < WioTrackerL1Board::MIN_REQUESTED_DBM || dbm > WioTrackerL1Board::MAX_REQUESTED_DBM) {
+      return RADIOLIB_ERR_INVALID_OUTPUT_POWER;
+    }
     _requested = dbm;
-    return checkOutputPower(dbm, nullptr);
+    return RADIOLIB_ERR_NONE;
   }
 
   // RadioLibWrapper::idle() resets RX state but discards the return value.
@@ -68,7 +137,7 @@ public:
   int8_t requested() const { return _requested; }
 
   bool applyDrive(int8_t drive) {
-    if (drive < -9 || drive > WioTrackerL1Board::MAX_DRIVE) return false;
+    if (drive < WioTrackerL1Board::MIN_DRIVE || drive > WioTrackerL1Board::MAX_DRIVE) return false;
     uint8_t before = 0;
     if (!readOcp(before)) return false;
     if (before != OCP) {
@@ -79,6 +148,7 @@ public:
 
     // Same fixed PA and ramp as SX1262::setOutputPower(drive, false).
     // SetPaConfig can change OCP even if a subsequent command fails.
+    // uint8_t cast preserves two's-complement encoding for negative drive.
     bool configured = setPaConfig(0x04, RADIOLIB_SX126X_PA_CONFIG_SX1262, 0x07) == RADIOLIB_ERR_NONE
                    && setTxParams(uint8_t(drive), RADIOLIB_SX126X_PA_RAMP_200U) == RADIOLIB_ERR_NONE;
     bool restored = restoreOcp();
@@ -88,7 +158,7 @@ public:
 
 class WioTrackerL1RadioWrapper : public CustomSX1262Wrapper {
   WioTrackerL1Radio& _lora;
-  bool _low = true;  // Report hysteresis without ever unlocking a higher ceiling.
+  bool _low = true;  // Optional VBAT guard hysteresis; does not cap drive.
 
   static bool validBandwidth(float bw) {
     if (!WioTrackerL1Radio::finiteValue(bw)) return false;
@@ -170,13 +240,14 @@ public:
     _low = false;
 #endif
 
-    const int8_t ceiling = WioTrackerL1Board::MAX_DRIVE;
     const int8_t requested = _lora.requested();
-    if (requested < -9 || requested > 22) {
-      tx.result = "blocked: drive";
+    tx.requested = requested;
+    if (requested < WioTrackerL1Board::MIN_REQUESTED_DBM ||
+        requested > WioTrackerL1Board::MAX_REQUESTED_DBM) {
+      tx.result = "blocked: power";
       return false;
     }
-    tx.drive = requested < ceiling ? requested : ceiling;
+    tx.drive = WioTrackerL1Radio::driveForConducted(requested);
     if (!_lora.applyDrive(tx.drive)) {
       tx.result = "blocked: drive/OCP";
       return false;
@@ -185,7 +256,7 @@ public:
     bool started = CustomSX1262Wrapper::startSendRaw(bytes, len);
     if (!started) tx.result = "start failed";
     else if (_low) tx.result = "started: low";
-    else tx.result = "started: capped";
+    else tx.result = "started";
     return started;
   }
 };
