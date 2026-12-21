@@ -10,13 +10,21 @@
 
 class WioTrackerL1Board : public NRF52BoardDCDC {
 public:
-  // SX1262 command limit for the 1W board. RF output depends on the external PA.
-  static constexpr int8_t MAX_DRIVE = 2;
+  // UI / prefs request conducted module output in dBm (Seeed default 30 dBm).
+  static constexpr int8_t MIN_REQUESTED_DBM = -9;
+  static constexpr int8_t MAX_REQUESTED_DBM = 30;
+  // Raw SX1262 SetTxParams drive. RadioLib accepts -9..22, but the
+  // Wio-SX1262-1W datasheet says drive > 15 has an extremely high damage risk.
+  // Drive 15 is the datasheet 30 dBm point (Figure 3 / Figure 7). Drive 14 is
+  // skipped: Seeed warns that SX1262 setting 14 can collapse the PA supply.
+  static constexpr int8_t MIN_DRIVE = -9;
+  static constexpr int8_t MAX_DRIVE = 15;
 
   struct TxAttempt {
     const char* result = "not attempted";
     uint16_t mv = 0;
-    int8_t drive = INT8_MIN;
+    int8_t requested = INT8_MIN;  // conducted dBm requested by UI/prefs
+    int8_t drive = INT8_MIN;      // raw SX1262 setting applied to the PA
     bool sampled = false;
   };
 
